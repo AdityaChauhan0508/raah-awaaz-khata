@@ -148,7 +148,7 @@ function Home() {
           return true;
         }
         const next: Pending = { kind: "save", entries: r.entries, transcript };
-        setPending(next); pendingRef.current = next;
+        setPending(next); pendingRef.current = next; setPhase("confirming");
         const recent = await refresh(deviceId);
         if (isDuplicate(r.entries, recent, Date.now())) { await talk(P.dup); return true; }
         await talk((c.large ? "रकम बड़ी है, ध्यान से सुनिए। " : "") + confirmSpeech(r.entries));
@@ -168,7 +168,7 @@ function Home() {
         if (!last) { await talk(P.nothing); return false; }
         const label = `${categoryLabel(last.category)} ₹${formatINR(last.amount)}`;
         const next: Pending = { kind: "delete", id: last.id, label };
-        setPending(next); pendingRef.current = next;
+        setPending(next); pendingRef.current = next; setPhase("confirming");
         await talk(`आख़िरी एंट्री ${label} हटाऊँ? हाँ या नहीं?`);
         return true;
       }

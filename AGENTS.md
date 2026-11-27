@@ -28,3 +28,8 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Project rules
+- Gemini calls run only in server functions (src/lib/gemini.server.ts) with GEMINI_API_KEY; models from GEMINI_STT_MODEL / GEMINI_TTS_MODEL env. Why: user's own key, no Edge Functions on this stack.
+- Visitors are identified by a random device UUID in localStorage; entries are read/written only via server functions filtered by device_id (RLS on, no client policies). Why: anonymous sign-ups are not allowed on Lovable Cloud.
+- Totals are always computed in code (src/lib/ledger.ts), never by the model. Why: spec forbids AI arithmetic.

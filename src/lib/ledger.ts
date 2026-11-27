@@ -65,7 +65,7 @@ export function confirmSpeech(entries: ParsedEntry[]): string {
   const parts = entries.map((e) =>
     e.type === "income"
       ? `${categoryLabel(e.category)} से ${e.amount} कमाई`
-      : `${categoryLabel(e.category)} ${e.amount} खर्चा`,
+      : `${e.note || categoryLabel(e.category)} ${e.amount} खर्चा`,
   );
   return `समझा: ${parts.join(", ")}। सही है?`;
 }
