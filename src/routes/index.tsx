@@ -122,12 +122,12 @@ function Home() {
         if (p.kind === "save") {
           await saveFn({ data: { deviceId, transcript: p.transcript, entries: p.entries.map((e) => ({ ...e, amount: e.amount ?? 0 })) } });
           await refresh(deviceId);
-          setPending(null);
+          setPending(null); pendingRef.current = null; setPhase("idle");
           await talk(P.saved);
         } else {
           await deleteFn({ data: { deviceId, id: p.id } });
           await refresh(deviceId);
-          setPending(null);
+          setPending(null); pendingRef.current = null; setPhase("idle");
           await talk(P.deleted);
         }
         return false;
