@@ -24,46 +24,159 @@ export function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
-function playBlob(blob: Blob): Promise<void> {
+// ---- speech output (stoppable) ----
+let gen = 0;
+let stopCurrent: (() => void) | null = null;
+
+/** Stop any speech now; pending say() calls resolve immediately. */
+export function stopSpeech() {
+  gen++;
+  stopCurrent?.();
+  stopCurrent = null;
+  if (typeof window !== "undefined" && "speechSynthesis" in window) window.speechSynthesis.cancel();
+}
+
+function playBlob(blob: Blob, onStart?: () => void): Promise<void> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(blob);
     const a = new Audio(url);
-    a.onended = a.onerror = () => { URL.revokeObjectURL(url); resolve(); };
-    a.play().catch(() => resolve());
+    const end = () => { URL.revokeObjectURL(url); stopCurrent = null; resolve(); };
+    a.onended = a.onerror = end;
+    a.onplaying = () => onStart?.();
+    stopCurrent = () => { a.pause(); end(); };
+    a.play().catch(end);
   });
 }
 
-function browserSpeak(text: string): Promise<void> {
+function browserSpeak(text: string, onStart?: () => void): Promise<void> {
   return new Promise((resolve) => {
     if (!("speechSynthesis" in window)) return resolve();
     const u = new SpeechSynthesisUtterance(text);
     u.lang = "hi-IN";
-    u.onend = u.onerror = () => resolve();
+    u.onstart = () => onStart?.();
+    u.onend = u.onerror = () => { stopCurrent = null; resolve(); };
+    stopCurrent = () => resolve();
     window.speechSynthesis.cancel();
     window.speechSynthesis.speak(u);
   });
 }
 
 const cache = new Map<string, Blob>();
+const inflight = new Map<string, Promise<Blob>>();
 
-/** Speak with Gemini TTS, falling back to the browser voice after 6s or on error. */
-export async function say(text: string, tts: (t: string) => Promise<string>, cacheIt = false): Promise<void> {
+function fetchVoice(text: string, tts: (t: string) => Promise<string>): Promise<Blob> {
+  const hit = inflight.get(text);
+  if (hit) return hit;
+  const p = Promise.race([
+    tts(text),
+    new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timeout")), 6000)),
+  ]).then((pcm) => pcmToWav(pcm)).finally(() => inflight.delete(text));
+  inflight.set(text, p);
+  return p;
+}
+
+/** Speak with Gemini TTS, falling back to the browser voice after 6s or on error. Stoppable with stopSpeech(). */
+export async function say(
+  text: string,
+  tts: (t: string) => Promise<string>,
+  opts: { cache?: boolean; onStart?: (() => void) | undefined } = {},
+): Promise<void> {
+  stopSpeech();
+  const my = gen;
   let blob = cache.get(text);
   if (!blob) {
     try {
-      const pcm = await Promise.race([
-        tts(text),
-        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timeout")), 6000)),
-      ]);
-      blob = pcmToWav(pcm);
-      if (cacheIt) cache.set(text, blob);
+      blob = await fetchVoice(text, tts);
+      if (opts.cache) cache.set(text, blob);
     } catch {
-      return browserSpeak(text);
+      if (my !== gen) return;
+      return browserSpeak(text, opts.onStart);
     }
   }
-  return playBlob(blob);
+  if (my !== gen) return;
+  return playBlob(blob, opts.onStart);
 }
 
+/** Warm the cache for fixed phrases, one at a time in the background. */
+export async function preloadPhrases(list: string[], tts: (t: string) => Promise<string>) {
+  for (const t of list) {
+    if (cache.has(t)) continue;
+    try { cache.set(t, await fetchVoice(t, tts)); } catch { /* browser voice will cover it */ }
+  }
+}
+
+/** Short two-note chime plus a buzz, used after a save. */
+export function chime() {
+  try {
+    const ctx = new AudioContext();
+    const now = ctx.currentTime;
+    [880, 1320].forEach((f, i) => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = "sine"; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, now + i * 0.12);
+      g.gain.exponentialRampToValueAtTime(0.25, now + i * 0.12 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.12 + 0.25);
+      o.connect(g).connect(ctx.destination);
+      o.start(now + i * 0.12); o.stop(now + i * 0.12 + 0.3);
+    });
+    setTimeout(() => void ctx.close(), 800);
+  } catch { /* no audio */ }
+  navigator.vibrate?.([60, 40, 60]);
+}
+
+// ---- fast yes/no via browser speech recognition ----
+type SR = {
+  lang: string; interimResults: boolean; maxAlternatives: number; continuous: boolean;
+  onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onerror: (() => void) | null; onend: (() => void) | null;
+  start: () => void; abort: () => void;
+};
+
+export function hasSpeechRecognition(): boolean {
+  const w = window as unknown as Record<string, unknown>;
+  return Boolean(w["SpeechRecognition"] || w["webkitSpeechRecognition"]);
+}
+
+/** Resolves on the first interim match, or null on no match / error / timeout. */
+export function recognizeYesNo(
+  match: (t: string) => "yes" | "no" | null,
+  timeoutMs: number,
+): { done: Promise<{ answer: "yes" | "no" | null; text: string }>; stop: () => void } {
+  const w = window as unknown as Record<string, new () => SR>;
+  const Ctor = w["SpeechRecognition"] || w["webkitSpeechRecognition"];
+  if (!Ctor) return { done: Promise.resolve({ answer: null, text: "" }), stop: () => {} };
+  const r = new Ctor();
+  r.lang = "hi-IN"; r.interimResults = true; r.maxAlternatives = 3; r.continuous = true;
+  let settle: (v: { answer: "yes" | "no" | null; text: string }) => void = () => {};
+  let last = "";
+  let finished = false;
+  const done = new Promise<{ answer: "yes" | "no" | null; text: string }>((res) => { settle = res; });
+  const finish = (answer: "yes" | "no" | null) => {
+    if (finished) return;
+    finished = true;
+    window.clearTimeout(timer);
+    try { r.abort(); } catch { /* already stopped */ }
+    settle({ answer, text: last });
+  };
+  const timer = window.setTimeout(() => finish(null), timeoutMs);
+  r.onresult = (e) => {
+    for (let i = 0; i < e.results.length; i++) {
+      const res = e.results[i]!;
+      for (let j = 0; j < res.length; j++) {
+        const t = res[j]!.transcript;
+        last = t;
+        const a = match(t);
+        if (a) return finish(a);
+      }
+    }
+  };
+  r.onerror = () => finish(null);
+  r.onend = () => finish(null);
+  try { r.start(); } catch { finish(null); }
+  return { done, stop: () => finish(null) };
+}
+
+// ---- recording ----
 export type RecordOutcome =
   | { kind: "audio"; blob: Blob; mimeType: string }
   | { kind: "short" }
@@ -77,10 +190,24 @@ export interface Recording {
   done: Promise<RecordOutcome>;
 }
 
-export async function startRecording(): Promise<Recording | { kind: "denied" | "error" }> {
+export interface RecordOptions {
+  /** Hard stop. */ maxMs?: number;
+  /** Silence after speech that ends the take. */ silenceMs?: number;
+  /** Never stop for silence before this. */ minMs?: number;
+  /** Give up if no speech by then. */ noSpeechMs?: number;
+}
+
+/**
+ * Records from the moment the mic opens (so the first syllable is never clipped),
+ * calibrates the silence threshold from the first 300 ms of ambient noise.
+ */
+export async function startRecording(o: RecordOptions = {}): Promise<Recording | { kind: "denied" | "error" }> {
+  const { maxMs = 20000, silenceMs = 1500, minMs = 1000, noSpeechMs = 8000 } = o;
   let stream: MediaStream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+    });
   } catch (e) {
     const name = (e as { name?: string }).name;
     return { kind: name === "NotAllowedError" || name === "SecurityError" ? "denied" : "error" };
@@ -95,6 +222,7 @@ export async function startRecording(): Promise<Recording | { kind: "denied" | "
   rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
   const start = performance.now();
   let speechAt = 0, lastLoud = 0, heard = false, stopped = false;
+  let floorSum = 0, floorN = 0, threshold = 0.08;
   const buf = new Uint8Array(analyser.fftSize);
 
   let stop = () => {};
@@ -107,9 +235,8 @@ export async function startRecording(): Promise<Recording | { kind: "denied" | "
       rec.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
         void ctx.close();
-        const dur = (performance.now() - start) / 1000;
         if (forceNoSpeech || !heard) return resolve({ kind: "nospeech" });
-        if (dur < 0.7 || performance.now() - speechAt < 300) return resolve({ kind: "short" });
+        if (lastLoud - speechAt < 150) return resolve({ kind: "short" });
         const mimeType = rec.mimeType || "audio/webm";
         resolve({ kind: "audio", blob: new Blob(chunks, { type: mimeType }), mimeType });
       };
@@ -122,12 +249,18 @@ export async function startRecording(): Promise<Recording | { kind: "denied" | "
       for (const b of buf) { const x = (b - 128) / 128; sum += x * x; }
       const rms = Math.sqrt(sum / buf.length);
       const now = performance.now();
-      if (rms > 0.04) { if (!heard) { heard = true; speechAt = now; } lastLoud = now; }
-      if (!heard && now - start > 8000) finish(true);
-      else if (heard && now - lastLoud > 2000) finish();
-      else if (now - start > 20000) finish();
-    }, 100);
-    rec.start(250);
+      const t = now - start;
+      if (t < 300) {
+        floorSum += rms; floorN++;
+        threshold = Math.min(0.15, Math.max(0.02, (floorSum / floorN) * 3));
+        if (rms < 0.08) return; // during calibration only clear speech counts
+      }
+      if (rms > threshold) { if (!heard) { heard = true; speechAt = now; } lastLoud = now; }
+      if (!heard && t > noSpeechMs) finish(true);
+      else if (heard && t > minMs && now - lastLoud > silenceMs) finish();
+      else if (t > maxMs) finish();
+    }, 50);
+    rec.start(100);
   });
   return { analyser, stop: () => stop(), done };
 }

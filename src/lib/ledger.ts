@@ -14,6 +14,7 @@ export interface ListenResult {
   confidence: Confidence;
   intent: Intent;
   entries: ParsedEntry[];
+  clarify_question?: string | null;
 }
 export interface Totals { income: number; expense: number; net: number }
 
@@ -22,6 +23,7 @@ export const EXPENSE_CATEGORIES = [
   "fuel", "EMI", "challan", "repair", "food", "toll", "parking", "commission", "other",
 ] as const;
 export const LARGE_AMOUNT = 20000;
+export const MAX_AMOUNT = 200000;
 export const DUPLICATE_WINDOW_MS = 60_000;
 
 const BRAND_MAP: Record<string, string> = {
@@ -29,17 +31,68 @@ const BRAND_MAP: Record<string, string> = {
   rapido: "Rapido", rapeedo: "Rapido", repido: "Rapido",
 };
 
+const EXPENSE_WORDS: Record<string, string> = {
+  cng: "fuel", petrol: "fuel", diesel: "fuel", gas: "fuel", fuel: "fuel",
+  chai: "food", khana: "food", nashta: "food", food: "food",
+  kist: "EMI", kista: "EMI", emi: "EMI",
+  puncture: "repair", tyre: "repair", tire: "repair", service: "repair", mistri: "repair", repair: "repair",
+  toll: "toll", fastag: "toll", commission: "commission", cut: "commission",
+};
+
+/** Map a model category to a known one; anything unknown becomes "other". */
 export function normalizeCategory(type: EntryType, raw: string): string {
   const key = raw.trim().toLowerCase();
-  const brand = BRAND_MAP[key];
   if (type === "income") {
+    const brand = BRAND_MAP[key];
     if (brand) return brand;
     const hit = INCOME_CATEGORIES.find((c) => c.toLowerCase() === key);
-    return hit ?? "cash";
+    return hit ?? "other";
   }
-  if (["cng", "petrol", "diesel", "gas", "fuel"].includes(key)) return "fuel";
+  const word = EXPENSE_WORDS[key];
+  if (word) return word;
   const hit = EXPENSE_CATEGORIES.find((c) => c.toLowerCase() === key);
   return hit ?? "other";
+}
+
+/** Integer rupees 1..MAX_AMOUNT, otherwise null (never guessed). */
+export function cleanAmount(a: unknown): number | null {
+  return typeof a === "number" && Number.isInteger(a) && a >= 1 && a <= MAX_AMOUNT ? a : null;
+}
+
+function digitsIn(text: string): number[] {
+  const ascii = text.replace(/[०-९]/g, (d) => String(d.charCodeAt(0) - 0x0966)).replace(/(\d),(?=\d)/g, "$1");
+  return (ascii.match(/\d+/g) ?? []).map(Number);
+}
+
+/** Code-side validation of whatever the model returned. */
+export function sanitizeResult(p: Partial<ListenResult> & { entries?: Partial<ParsedEntry>[] }): ListenResult {
+  const entries: ParsedEntry[] = (p.entries ?? []).map((e) => {
+    const type: EntryType = e.type === "income" ? "income" : "expense";
+    return { type, category: normalizeCategory(type, e.category ?? ""), amount: cleanAmount(e.amount), note: e.note ?? "" };
+  });
+  const heard = p.heard_text ?? "";
+  let confidence: Confidence = p.confidence === "high" || p.confidence === "medium" ? p.confidence : "low";
+  const nums = digitsIn(heard);
+  if (confidence === "high" && nums.some((n) => !entries.some((e) => e.amount === n))) confidence = "medium";
+  return {
+    heard_text: heard,
+    confidence,
+    intent: p.intent ?? "unclear",
+    entries,
+    clarify_question: p.clarify_question?.trim() || null,
+  };
+}
+
+const YES_WORDS = ["हाँ", "हां", "हा", "haan", "han", "ha", "haa", "जी", "ji", "ji haan", "सही", "sahi", "ठीक है", "ठीक", "theek hai", "thik hai", "bilkul", "बिल्कुल", "ok", "okay", "yes", "correct"];
+const NO_WORDS = ["नहीं", "नही", "nahi", "nahin", "na", "ना", "nah", "गलत", "ग़लत", "galat", "mat", "मत", "cancel", "dobara", "दोबारा", "no"];
+
+/** Fast yes/no from a (possibly interim) transcript. "No" wins so "ji nahi" is no. */
+export function matchYesNo(text: string): "yes" | "no" | null {
+  const s = ` ${text.normalize("NFC").toLowerCase().replace(/[.,!?।'"]/g, " ").replace(/\s+/g, " ").trim()} `;
+  const has = (w: string) => s.includes(` ${w} `);
+  if (NO_WORDS.some(has)) return "no";
+  if (YES_WORDS.some(has)) return "yes";
+  return null;
 }
 
 export function computeTotals(rows: { type: string; amount: number | string }[]): Totals {
@@ -61,13 +114,17 @@ const HI_CAT: Record<string, string> = {
 };
 export function categoryLabel(c: string): string { return HI_CAT[c] ?? c; }
 
+/** Short read-back, at most 12 words. */
 export function confirmSpeech(entries: ParsedEntry[]): string {
   const parts = entries.map((e) =>
     e.type === "income"
-      ? `${categoryLabel(e.category)} से ${e.amount} कमाई`
+      ? `${categoryLabel(e.category)} ${e.amount} कमाई`
       : `${e.note || categoryLabel(e.category)} ${e.amount} खर्चा`,
   );
-  return `समझा: ${parts.join(", ")}। सही है?`;
+  const full = `समझा: ${parts.join(", ")}। सही है?`;
+  if (full.split(/\s+/).length <= 12) return full;
+  const t = computeTotals(entries.map((e) => ({ type: e.type, amount: e.amount ?? 0 })));
+  return `समझा: ${entries.length} एंट्री, कमाई ${t.income}, खर्चा ${t.expense}। सही है?`;
 }
 
 export function totalsSpeech(t: Totals, period: "today" | "week"): string {

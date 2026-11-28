@@ -33,3 +33,6 @@ use the editor.
 - Gemini calls run only in server functions (src/lib/gemini.server.ts) with GEMINI_API_KEY; models from GEMINI_STT_MODEL / GEMINI_TTS_MODEL env. Why: user's own key, no Edge Functions on this stack.
 - Visitors are identified by a random device UUID in localStorage; entries are read/written only via server functions filtered by device_id (RLS on, no client policies). Why: anonymous sign-ups are not allowed on Lovable Cloud.
 - Totals are always computed in code (src/lib/ledger.ts), never by the model. Why: spec forbids AI arithmetic.
+- Yes/no in the confirm step uses browser SpeechRecognition first (word list in src/lib/ledger.ts matchYesNo), then a short recording sent to the confirmAnswer server function. Why: speed; server is only the fallback.
+- Model output is always passed through sanitizeResult (src/lib/ledger.ts) before use. Why: amounts/categories must be validated in code.
+- Theme is the `dark` class on <html>, set before paint by an inline script in __root.tsx from localStorage "rk-theme" or the system setting. Why: no flash, system default with manual toggle.

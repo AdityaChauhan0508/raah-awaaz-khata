@@ -1,12 +1,12 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { geminiListen, geminiSpeak } from "./gemini.server";
+import { geminiConfirm, geminiListen, geminiSpeak } from "./gemini.server";
 
 const device = z.string().uuid();
 const entrySchema = z.object({
   type: z.enum(["income", "expense"]),
   category: z.string().min(1).max(40),
-  amount: z.number().positive().max(10_000_000),
+  amount: z.number().int().min(1).max(200_000),
   note: z.string().max(200),
 });
 
@@ -26,6 +26,10 @@ export const listen = createServerFn({ method: "POST" })
     ]).parse(d),
   )
   .handler(async ({ data }) => geminiListen(data));
+
+export const confirmAnswer = createServerFn({ method: "POST" })
+  .inputValidator((d) => z.object({ audio: z.string().min(10).max(1_000_000), mimeType: z.string().max(80) }).parse(d))
+  .handler(async ({ data }) => ({ answer: await geminiConfirm(data.audio, data.mimeType) }));
 
 export const speak = createServerFn({ method: "POST" })
   .inputValidator((d) => z.object({ text: z.string().min(1).max(300) }).parse(d))

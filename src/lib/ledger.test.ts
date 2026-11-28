@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { checkLog, computeTotals, formatINR, isDuplicate, normalizeCategory } from "./ledger";
+import { checkLog, computeTotals, confirmSpeech, formatINR, isDuplicate, matchYesNo, normalizeCategory, sanitizeResult } from "./ledger";
 
 describe("ledger rules", () => {
   it("totals computed in code", () => {
@@ -34,5 +34,44 @@ describe("ledger rules", () => {
     const e = [{ type: "income" as const, category: "Uber", amount: 500, note: "" }];
     expect(isDuplicate(e, [{ type: "income", category: "Uber", amount: 500, created_at: new Date(now - 30_000).toISOString() }], now)).toBe(true);
     expect(isDuplicate(e, [{ type: "income", category: "Uber", amount: 500, created_at: new Date(now - 90_000).toISOString() }], now)).toBe(false);
+  });
+  it("vocabulary maps, unknown becomes other", () => {
+    expect(normalizeCategory("expense", "chai")).toBe("food");
+    expect(normalizeCategory("expense", "kist")).toBe("EMI");
+    expect(normalizeCategory("expense", "puncture")).toBe("repair");
+    expect(normalizeCategory("expense", "FASTag")).toBe("toll");
+    expect(normalizeCategory("expense", "cut")).toBe("commission");
+    expect(normalizeCategory("expense", "xyz")).toBe("other");
+    expect(normalizeCategory("income", "xyz")).toBe("other");
+  });
+  it("amount must be integer 1..200000", () => {
+    const r = sanitizeResult({ heard_text: "", confidence: "high", intent: "log", entries: [
+      { type: "income", category: "Uber", amount: 250000, note: "" },
+      { type: "expense", category: "fuel", amount: 99.5, note: "" },
+      { type: "expense", category: "fuel", amount: 0, note: "" },
+      { type: "expense", category: "fuel", amount: 200000, note: "" }] });
+    expect(r.entries.map((e) => e.amount)).toEqual([null, null, null, 200000]);
+  });
+  it("digits not matching amounts lower confidence to medium", () => {
+    const e = [{ type: "income" as const, category: "Uber", amount: 1800, note: "" }];
+    expect(sanitizeResult({ heard_text: "Uber se 1800", confidence: "high", intent: "log", entries: e }).confidence).toBe("high");
+    expect(sanitizeResult({ heard_text: "Uber se 1500", confidence: "high", intent: "log", entries: e }).confidence).toBe("medium");
+    expect(sanitizeResult({ heard_text: "उबर से १८००", confidence: "high", intent: "log", entries: e }).confidence).toBe("high");
+  });
+  it("yes/no words", () => {
+    expect(matchYesNo("जी हाँ")).toBe("yes");
+    expect(matchYesNo("haan sahi hai")).toBe("yes");
+    expect(matchYesNo("theek hai")).toBe("yes");
+    expect(matchYesNo("ji nahi")).toBe("no");
+    expect(matchYesNo("नहीं, गलत")).toBe("no");
+    expect(matchYesNo("banana")).toBe(null);
+  });
+  it("short read-back", () => {
+    const s = confirmSpeech([
+      { type: "income", category: "Uber", amount: 1800, note: "" },
+      { type: "expense", category: "fuel", amount: 600, note: "CNG" }]);
+    expect(s).toBe("समझा: Uber 1800 कमाई, CNG 600 खर्चा। सही है?");
+    const many = confirmSpeech(Array.from({ length: 5 }, () => ({ type: "expense" as const, category: "food", amount: 50, note: "chai" })));
+    expect(many.split(/\s+/).length).toBeLessThanOrEqual(12);
   });
 });
