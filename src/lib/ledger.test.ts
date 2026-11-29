@@ -1,7 +1,24 @@
 import { describe, it, expect } from "vitest";
-import { checkLog, computeTotals, confirmSpeech, formatINR, isDuplicate, matchYesNo, normalizeCategory, sanitizeResult } from "./ledger";
+import { checkLog, computeTotals, confirmSpeech, duplicateIndices, formatINR, isDuplicate, istDate, matchYesNo, normalizeCategory, sanitizeResult } from "./ledger";
 
 describe("ledger rules", () => {
+  it("today changes at IST midnight, not UTC midnight", () => {
+    expect(istDate(0, Date.parse("2026-11-29T18:29:59Z"))).toBe("2026-11-29");
+    expect(istDate(0, Date.parse("2026-11-29T18:30:00Z"))).toBe("2026-11-30");
+  });
+  it("this week starts six IST calendar days before today", () => {
+    expect(istDate(6, Date.parse("2026-11-29T18:30:00Z"))).toBe("2026-11-24");
+  });
+  it("duplicates identify each matching item and expire at 60 seconds", () => {
+    const now = Date.parse("2026-11-29T18:30:10Z");
+    const entries = [{ type: "income" as const, category: "Uber", amount: 1800, note: "" }, { type: "expense" as const, category: "fuel", amount: 600, note: "" }];
+    const recent = [{ type: "expense", category: "fuel", amount: 600, created_at: new Date(now - 59_999).toISOString() }];
+    expect(duplicateIndices(entries, recent, now)).toEqual([1]);
+    expect(duplicateIndices(entries, recent.map((r) => ({ ...r, created_at: new Date(now - 60_000).toISOString() })), now)).toEqual([]);
+    expect(duplicateIndices(entries, recent.map((r) => ({ ...r, amount: 601 })), now)).toEqual([]);
+    expect(duplicateIndices(entries, recent.map((r) => ({ ...r, category: "food" })), now)).toEqual([]);
+    expect(duplicateIndices(entries, recent.map((r) => ({ ...r, type: "income" })), now)).toEqual([]);
+  });
   it("totals computed in code", () => {
     expect(computeTotals([{ type: "income", amount: 2500 }, { type: "expense", amount: "1140" }])).toEqual({ income: 2500, expense: 1140, net: 1360 });
   });

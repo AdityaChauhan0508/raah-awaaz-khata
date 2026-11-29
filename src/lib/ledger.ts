@@ -109,16 +109,35 @@ export function formatINR(n: number): string {
 }
 
 const HI_CAT: Record<string, string> = {
-  fuel: "CNG/पेट्रोल", cash: "कैश", tip: "टिप", food: "खाना", repair: "रिपेयर",
-  toll: "टोल", parking: "पार्किंग", commission: "कमीशन", other: "अन्य", challan: "चालान", EMI: "EMI",
+  Uber: "उबर", Ola: "ओला", Rapido: "रैपिडो",
+  fuel: "सीएनजी / पेट्रोल", cash: "कैश", tip: "टिप", food: "खाना", repair: "रिपेयर",
+  toll: "टोल", parking: "पार्किंग", commission: "कमीशन", other: "अन्य", challan: "चालान", EMI: "किस्त",
 };
 export function categoryLabel(c: string): string { return HI_CAT[c] ?? c; }
+
+export function distinctNote(category: string, note: string | null): string | null {
+  if (!note?.trim()) return null;
+  const n = note.trim();
+  const normalized = n.toLowerCase().replace(/[\s/]/g, "");
+  if ([category, categoryLabel(category)].some((s) => s.toLowerCase().replace(/[\s/]/g, "").includes(normalized))) return null;
+  if ((category !== "other" && normalizeCategory("income", n) === category) || (category === "fuel" && normalizeCategory("expense", n) === "fuel")) return null;
+  const aliases: Record<string, string[]> = { toll: ["टोल", "toll"], EMI: ["किस्त", "emi", "kist"], food: ["खाना", "food", "khana"], repair: ["रिपेयर", "repair"], parking: ["पार्किंग", "parking"], commission: ["कमीशन", "commission"] };
+  return aliases[category]?.includes(n.toLowerCase()) ? null : n;
+}
+
+export function istDate(offsetDays = 0, now = Date.now()): string {
+  return new Date(now + 5.5 * 3600_000 - offsetDays * 86400_000).toISOString().slice(0, 10);
+}
+
+export function formatISTTime(value: string): string {
+  return new Date(value).toLocaleTimeString("hi-IN", { timeZone: "Asia/Kolkata", hour: "numeric", minute: "2-digit" });
+}
 
 /** Short read-back, at most 12 words. */
 export function confirmSpeech(entries: ParsedEntry[]): string {
   const parts = entries.map((e) =>
     e.type === "income"
-      ? `${categoryLabel(e.category)} ${e.amount} कमाई`
+        ? `${e.category} ${e.amount} कमाई`
       : `${e.note || categoryLabel(e.category)} ${e.amount} खर्चा`,
   );
   const full = `समझा: ${parts.join(", ")}। सही है?`;
@@ -143,7 +162,8 @@ export function checkLog(r: ListenResult): LogCheck {
   const valid = r.entries.filter((e) => e.amount != null && e.amount > 0);
   if (valid.length === 0) return { kind: "unclear" };
   const idx = r.entries.findIndex((e) => e.amount == null || !(e.amount > 0));
-  if (idx >= 0) return { kind: "missing_amount", entry: r.entries[idx]!, index: idx };
+  const missing = r.entries[idx];
+  if (missing) return { kind: "missing_amount", entry: missing, index: idx };
   return { kind: "ok", large: r.entries.some((e) => (e.amount ?? 0) > LARGE_AMOUNT) };
 }
 
@@ -152,11 +172,15 @@ export function isDuplicate(
   recent: { type: string; category: string; amount: number | string; created_at: string }[],
   now: number,
 ): boolean {
-  return entries.some((e) =>
+  return duplicateIndices(entries, recent, now).length > 0;
+}
+
+export function duplicateIndices(entries: ParsedEntry[], recent: { type: string; category: string; amount: number | string; created_at: string }[], now: number): number[] {
+  return entries.flatMap((e, i) =>
     recent.some(
       (r) =>
         r.type === e.type && r.category === e.category && Number(r.amount) === e.amount &&
-        now - new Date(r.created_at).getTime() < DUPLICATE_WINDOW_MS,
-    ),
+        now - new Date(r.created_at).getTime() >= 0 && now - new Date(r.created_at).getTime() < DUPLICATE_WINDOW_MS,
+    ) ? [i] : [],
   );
 }

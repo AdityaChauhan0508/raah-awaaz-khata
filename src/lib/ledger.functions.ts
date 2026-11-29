@@ -1,8 +1,14 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { geminiConfirm, geminiListen, geminiSpeak } from "./gemini.server";
+import { duplicateIndices, istDate } from "./ledger";
+import { audioInput, listenInput } from "./ledger-input";
 
 const device = z.string().uuid();
+function validate<T>(schema: z.ZodType<T>, input: unknown) {
+  const result = schema.safeParse(input);
+  return result.success ? { ok: true as const, data: result.data } : { ok: false as const, error: "Invalid input" };
+}
 const entrySchema = z.object({
   type: z.enum(["income", "expense"]),
   category: z.string().min(1).max(40),
@@ -10,30 +16,21 @@ const entrySchema = z.object({
   note: z.string().max(200),
 });
 
-function istDate(offsetDays = 0): string {
-  const d = new Date(Date.now() + 5.5 * 3600_000 - offsetDays * 86400_000);
-  return d.toISOString().slice(0, 10);
-}
 async function admin() {
   return (await import("@/integrations/supabase/client.server")).supabaseAdmin;
 }
 
 export const listen = createServerFn({ method: "POST" })
-  .inputValidator((d) =>
-    z.union([
-      z.object({ text: z.string().min(1).max(500) }),
-      z.object({ audio: z.string().min(10).max(4_000_000), mimeType: z.string().max(80) }),
-    ]).parse(d),
-  )
-  .handler(async ({ data }) => geminiListen(data));
+  .inputValidator((d) => validate(listenInput, d))
+  .handler(async ({ data }) => { if (!data.ok) return { error: data.error }; try { return await geminiListen(data.data); } catch { return { error: "Service unavailable" } as const; } });
 
 export const confirmAnswer = createServerFn({ method: "POST" })
-  .inputValidator((d) => z.object({ audio: z.string().min(10).max(1_000_000), mimeType: z.string().max(80) }).parse(d))
-  .handler(async ({ data }) => ({ answer: await geminiConfirm(data.audio, data.mimeType) }));
+  .inputValidator((d) => validate(audioInput, d))
+  .handler(async ({ data }) => { if (!data.ok) return { answer: "unclear" as const, error: data.error }; try { return { answer: await geminiConfirm(data.data.audio, data.data.mimeType) }; } catch { return { answer: "unclear" as const }; } });
 
 export const speak = createServerFn({ method: "POST" })
-  .inputValidator((d) => z.object({ text: z.string().min(1).max(300) }).parse(d))
-  .handler(async ({ data }) => ({ pcm: await geminiSpeak(data.text) }));
+  .inputValidator((d) => validate(z.object({ text: z.string().min(1).max(300) }), d))
+  .handler(async ({ data }) => { if (!data.ok) return { error: data.error }; try { return { pcm: await geminiSpeak(data.data.text) }; } catch { return { error: "Service unavailable" } as const; } });
 
 export const getToday = createServerFn({ method: "POST" })
   .inputValidator((d) => z.object({ deviceId: device }).parse(d))
@@ -45,7 +42,7 @@ export const getToday = createServerFn({ method: "POST" })
       .eq("device_id", data.deviceId)
       .eq("entry_date", istDate())
       .order("created_at", { ascending: false });
-    if (error) throw new Error(error.message);
+    if (error) throw new Error("Unable to access ledger");
     return rows.map((r) => ({ ...r, amount: Number(r.amount) }));
   });
 
@@ -57,22 +54,31 @@ export const getWeek = createServerFn({ method: "POST" })
       .from("entries")
       .select("type,amount")
       .eq("device_id", data.deviceId)
-      .gte("entry_date", istDate(6));
-    if (error) throw new Error(error.message);
+      .gte("entry_date", istDate(6))
+      .lte("entry_date", istDate());
+    // Seven IST calendar days, excluding future-dated records.
+    if (error) throw new Error("Unable to access ledger");
     return rows.map((r) => ({ type: r.type, amount: Number(r.amount) }));
   });
 
 export const saveEntries = createServerFn({ method: "POST" })
   .inputValidator((d) =>
-    z.object({ deviceId: device, transcript: z.string().max(1000), entries: z.array(entrySchema).min(1).max(10) }).parse(d),
+    z.object({ deviceId: device, transcript: z.string().max(1000), entries: z.array(entrySchema).min(1).max(10), duplicateConfirmed: z.boolean().default(false) }).parse(d),
   )
   .handler(async ({ data }) => {
     const db = await admin();
+    if (!data.duplicateConfirmed) {
+      const now = Date.now();
+      const { data: recent, error: recentError } = await db.from("entries").select("type,category,amount,created_at").eq("device_id", data.deviceId).gte("created_at", new Date(now - 60_000).toISOString());
+      if (recentError) throw new Error("Unable to save entries");
+      const duplicates = duplicateIndices(data.entries, recent ?? [], now);
+      if (duplicates.length) return { ok: false, duplicates } as const;
+    }
     const { error } = await db.from("entries").insert(
       data.entries.map((e) => ({ ...e, device_id: data.deviceId, raw_transcript: data.transcript, entry_date: istDate() })),
     );
-    if (error) throw new Error(error.message);
-    return { ok: true };
+    if (error) throw new Error("Unable to access ledger");
+    return { ok: true, duplicates: [] } as const;
   });
 
 export const deleteEntry = createServerFn({ method: "POST" })
@@ -80,7 +86,7 @@ export const deleteEntry = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     const db = await admin();
     const { error } = await db.from("entries").delete().eq("id", data.id).eq("device_id", data.deviceId);
-    if (error) throw new Error(error.message);
+    if (error) throw new Error("Unable to access ledger");
     return { ok: true };
   });
 

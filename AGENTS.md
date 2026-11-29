@@ -36,3 +36,6 @@ use the editor.
 - Yes/no in the confirm step uses browser SpeechRecognition first (word list in src/lib/ledger.ts matchYesNo), then a short recording sent to the confirmAnswer server function. Why: speed; server is only the fallback.
 - Model output is always passed through sanitizeResult (src/lib/ledger.ts) before use. Why: amounts/categories must be validated in code.
 - Theme is the `dark` class on <html>, set before paint by an inline script in __root.tsx from localStorage "rk-theme" or the system setting. Why: no flash, system default with manual toggle.
+- Shared input validation and request deadlines live in ledger-input.ts; IST and duplicate rules live in ledger.ts. Why: browser and server enforce the same limits.
+- Save all confirmed entries in one insert after a server-side recent-duplicate check, requiring an explicit second confirmation for newly detected duplicates. Why: avoid partial or accidental repeated saves.
+- Use the Button unstyled variant for the existing custom ledger controls. Why: retain dimensions and icons while sharing accessible focus behavior.

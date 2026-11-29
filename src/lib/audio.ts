@@ -161,9 +161,11 @@ export function recognizeYesNo(
   const timer = window.setTimeout(() => finish(null), timeoutMs);
   r.onresult = (e) => {
     for (let i = 0; i < e.results.length; i++) {
-      const res = e.results[i]!;
+      const res = e.results[i];
+      if (!res) continue;
       for (let j = 0; j < res.length; j++) {
-        const t = res[j]!.transcript;
+        const t = res[j]?.transcript;
+        if (!t) continue;
         last = t;
         const a = match(t);
         if (a) return finish(a);
@@ -201,7 +203,8 @@ export interface RecordOptions {
  * Records from the moment the mic opens (so the first syllable is never clipped),
  * calibrates the silence threshold from the first 300 ms of ambient noise.
  */
-export async function startRecording(o: RecordOptions = {}): Promise<Recording | { kind: "denied" | "error" }> {
+export async function startRecording(o: RecordOptions = {}): Promise<Recording | { kind: "denied" | "missing" | "unsupported" | "error" }> {
+  if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) return { kind: "unsupported" };
   const { maxMs = 20000, silenceMs = 1500, minMs = 1000, noSpeechMs = 8000 } = o;
   let stream: MediaStream;
   try {
@@ -210,14 +213,16 @@ export async function startRecording(o: RecordOptions = {}): Promise<Recording |
     });
   } catch (e) {
     const name = (e as { name?: string }).name;
-    return { kind: name === "NotAllowedError" || name === "SecurityError" ? "denied" : "error" };
+    return { kind: name === "NotAllowedError" || name === "SecurityError" ? "denied" : name === "NotFoundError" || name === "DevicesNotFoundError" ? "missing" : "error" };
   }
-  const ctx = new AudioContext();
+  let ctx: AudioContext;
+  let rec: MediaRecorder;
+  try { ctx = new AudioContext(); rec = new MediaRecorder(stream); }
+  catch { stream.getTracks().forEach((t) => t.stop()); return { kind: "unsupported" }; }
   const src = ctx.createMediaStreamSource(stream);
   const analyser = ctx.createAnalyser();
   analyser.fftSize = 1024;
   src.connect(analyser);
-  const rec = new MediaRecorder(stream);
   const chunks: Blob[] = [];
   rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
   const start = performance.now();

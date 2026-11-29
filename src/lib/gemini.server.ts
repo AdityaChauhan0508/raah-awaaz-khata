@@ -65,7 +65,7 @@ const SCHEMA = {
 
 function key(): string {
   const k = process.env["GEMINI_API_KEY"];
-  if (!k) throw new Error("GEMINI_API_KEY missing");
+  if (!k) throw new Error("Voice service unavailable");
   return k;
 }
 
@@ -85,16 +85,16 @@ async function generateJson(model: string, parts: Part[], schema: object, maxTok
       },
     });
   const call = (thinking: boolean) =>
-    fetch(`${BASE}/${model}:generateContent?key=${key()}`, {
+    fetch(`${BASE}/${model}:generateContent`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-goog-api-key": key() },
+      signal: AbortSignal.timeout(12_000),
       body: body(thinking),
     });
   let res = await call(true);
   if (res.status === 400) res = await call(false);
   if (res.status === 404 && model !== FAST) return generateJson(FAST, parts, schema, maxTokens);
   if (!res.ok) {
-    console.error("gemini", model, res.status, await res.text());
     throw new Error("gemini failed");
   }
   const json = (await res.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
@@ -124,7 +124,7 @@ const CONFIRM_SCHEMA = {
 
 /** Yes/no only, for the fallback when browser speech recognition can't decide. */
 export async function geminiConfirm(audio: string, mimeType: string): Promise<"yes" | "no" | "unclear"> {
-  const model = process.env["GEMINI_CONFIRM_MODEL"] || FAST;
+  const model = process.env["GEMINI_STT_MODEL"] || FAST;
   const out = (await generateJson(
     model,
     [{ text: "Hindi/Hinglish driver answers a yes/no question. haan/ji/sahi/theek hai=yes; nahi/galat/na/cancel=no. Else unclear." }, audioPart(audio, mimeType)],
@@ -137,9 +137,10 @@ export async function geminiConfirm(audio: string, mimeType: string): Promise<"y
 /** Returns base64 raw PCM (24kHz, 16-bit, mono). */
 export async function geminiSpeak(text: string): Promise<string> {
   const model = process.env["GEMINI_TTS_MODEL"] || "gemini-2.5-flash-preview-tts";
-  const res = await fetch(`${BASE}/${model}:generateContent?key=${key()}`, {
+  const res = await fetch(`${BASE}/${model}:generateContent`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "x-goog-api-key": key() },
+    signal: AbortSignal.timeout(12_000),
     body: JSON.stringify({
       contents: [{ parts: [{ text: `Say in a warm Hindi voice: ${text}` }] }],
       generationConfig: {
@@ -149,7 +150,6 @@ export async function geminiSpeak(text: string): Promise<string> {
     }),
   });
   if (!res.ok) {
-    console.error("gemini speak", res.status, await res.text());
     throw new Error("speak failed");
   }
   const json = (await res.json()) as {
